@@ -1,0 +1,35 @@
+# Merge into ~/.ssh/config yourself; never commit your populated SSH config.
+# Use existing private keys or your SSH agent. Keys do not belong in .env.
+Host swvpn-jump
+    HostName jump.example.com
+    User YOUR_SSH_USER
+    IdentityFile ~/.ssh/YOUR_PRIVATE_KEY
+    IdentitiesOnly yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+
+# Profile IDs are labels retained for compatibility; they are not IP addresses.
+Host swvpn-exit-76
+    HostName 203.0.113.10
+    User YOUR_SSH_USER
+    ProxyJump swvpn-jump
+    IdentityFile ~/.ssh/YOUR_PRIVATE_KEY
+    IdentitiesOnly yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+
+Host swvpn-exit-87
+    HostName 203.0.113.20
+    User YOUR_SSH_USER
+    ProxyJump swvpn-jump
+    IdentityFile ~/.ssh/YOUR_PRIVATE_KEY
+    IdentitiesOnly yes
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+
+# Optional: use your existing Teleport-generated SSH configuration instead.
+Host work-server
+    HostName work.example.com
+    User YOUR_WORK_USER
+    IdentityFile ~/.ssh/YOUR_PRIVATE_KEY
+    IdentitiesOnly yes

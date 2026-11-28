@@ -1,0 +1,11 @@
+#!/bin/zsh
+# First connection only. The recovery supervisor later retains the allocated port.
+set -eu
+configuration="$(python3 "$HOME/.swvpn/bin/swvpn_config.py" shell "$HOME/.config/swvpn/.env")"
+eval "$configuration"
+exec /usr/bin/env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    -u http_proxy -u https_proxy -u all_proxy \
+    /usr/bin/ssh -M -S "$HOME/.swvpn/workproxy/master.sock" -N -T \
+    -o BatchMode=yes -o ControlPersist=no -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 \
+    "$WORK_SSH_HOST"

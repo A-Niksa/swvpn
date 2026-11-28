@@ -1,0 +1,2 @@
+# Optional HTTP-to-SOCKS bridge; same version as the packaged setup uses.
+pproxy==2.7.9

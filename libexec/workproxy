@@ -1,0 +1,542 @@
+#!/bin/zsh
+
+set -u
+
+LOCAL_BRIDGE_HOST="127.0.0.1"
+LOCAL_BRIDGE_PORT="8118"
+SOCKS_PORT="9090"
+configuration="$(python3 "$HOME/.swvpn/bin/swvpn_config.py" shell "$HOME/.config/swvpn/.env")" || exit 1
+eval "$configuration"
+if [ -r "$HOME/.config/swvpn/selection" ]; then
+    IFS= read -r selected < "$HOME/.config/swvpn/selection"
+    case "$selected" in 76|87) SELECTED_SERVER="$selected" ;; *) echo 'Invalid saved selection' >&2; exit 1 ;; esac
+fi
+if [ -e "$HOME/Library/Application Support/SWVPN/desired" ] && [ -r "$HOME/Library/Application Support/SWVPN/active.conf" ]; then . "$HOME/Library/Application Support/SWVPN/active.conf"; fi
+SSH_HOST="$WORK_SSH_HOST"
+PROFILE="$SELECTED_SERVER"
+DIR="$HOME/.swvpn/workproxy"
+SOCKET="$DIR/master.sock"
+PORTFILE="$DIR/remote-port"
+BRIDGE_LABEL="local.swvpn-http-bridge"
+BRIDGE_PLIST="$HOME/Library/LaunchAgents/$BRIDGE_LABEL.plist"
+RECOVERY="$HOME/.swvpn/bin/workproxy-recovery.py"
+RECOVERY_LABEL="local.workproxy-recovery"
+RECOVERY_PLIST="$HOME/Library/LaunchAgents/$RECOVERY_LABEL.plist"
+RECOVERY_ENABLED="$DIR/recovery-enabled"
+mkdir -p "$DIR"
+
+# Teleport is reachable directly; do not route its transport through an exit
+# server which cannot reach the internal Teleport service.
+ssh_work() {
+    /usr/bin/env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+        -u http_proxy -u https_proxy -u all_proxy /usr/bin/ssh "$@"
+}
+
+master_up() {
+    [ -S "$SOCKET" ] || return 1
+
+    ssh_work \
+        -S "$SOCKET" \
+        -O check \
+        "$SSH_HOST" \
+        >/dev/null 2>&1
+}
+
+bridge_up() {
+    /usr/bin/nc -z -w 1 \
+        "$LOCAL_BRIDGE_HOST" \
+        "$LOCAL_BRIDGE_PORT" \
+        >/dev/null 2>&1
+}
+
+socks_up() {
+    /usr/bin/nc -z -w 1 \
+        127.0.0.1 \
+        "$SOCKS_PORT" \
+        >/dev/null 2>&1
+}
+
+ensure_bridge() {
+
+    if bridge_up; then
+        return 0
+    fi
+
+    echo "Starting HTTP bridge :${LOCAL_BRIDGE_PORT}..."
+
+    if [ ! -f "$BRIDGE_PLIST" ]; then
+        echo "ERROR: HTTP bridge LaunchAgent is missing:"
+        echo "  $BRIDGE_PLIST"
+        return 1
+    fi
+
+    if ! /bin/launchctl print \
+        "gui/$(id -u)/$BRIDGE_LABEL" \
+        >/dev/null 2>&1
+    then
+        /bin/launchctl bootstrap \
+            "gui/$(id -u)" \
+            "$BRIDGE_PLIST" \
+            >/dev/null 2>&1 || true
+    fi
+
+    /bin/launchctl kickstart -k \
+        "gui/$(id -u)/$BRIDGE_LABEL" \
+        >/dev/null 2>&1 || true
+
+    for i in {1..20}; do
+        bridge_up && return 0
+        /bin/sleep 0.25
+    done
+
+    echo "ERROR: Could not start HTTP bridge :${LOCAL_BRIDGE_PORT}."
+    return 1
+}
+
+ensure_auth() {
+
+    if ssh_work \
+        -o BatchMode=yes \
+        -o ConnectTimeout=8 \
+        "$SSH_HOST" \
+        true \
+        >/dev/null 2>&1
+    then
+        return 0
+    fi
+
+    [ -n "$TELEPORT_PROXY" ] && [ -n "$TELEPORT_CLUSTER" ] || {
+        echo "SSH authentication failed. Configure your work SSH alias; optional Teleport login needs TELEPORT_PROXY and TELEPORT_CLUSTER in .env." >&2
+        return 1
+    }
+    echo "Teleport authentication is required."
+    echo "Opening Teleport login..."
+
+    "$TSH_BIN" login \
+        --proxy="$TELEPORT_PROXY" \
+        "$TELEPORT_CLUSTER" || return 1
+
+    echo "Checking SSH again..."
+
+    ssh_work \
+        -o BatchMode=yes \
+        -o ConnectTimeout=10 \
+        "$SSH_HOST" \
+        true
+}
+
+configure_remote() {
+
+    local port="$1"
+
+    ssh_work \
+        -S "$SOCKET" \
+        "$SSH_HOST" \
+        "python3 - '$port' '$PROFILE'" <<'PY'
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+port = sys.argv[1]
+
+if not port.isdigit():
+    raise SystemExit("Invalid proxy port")
+
+proxy = f"http://127.0.0.1:{port}"
+
+home = Path.home()
+
+# -------------------------------------------------
+# Claude Code
+# -------------------------------------------------
+
+claude_dir = home / ".claude"
+claude_dir.mkdir(exist_ok=True)
+
+claude_settings = claude_dir / "settings.json"
+claude_backup = claude_dir / "settings.json.before-workproxy"
+
+if claude_settings.exists() and not claude_backup.exists():
+    shutil.copy2(claude_settings, claude_backup)
+
+if claude_settings.exists():
+    try:
+        data = json.loads(claude_settings.read_text())
+    except Exception as e:
+        raise SystemExit(f"Cannot parse {claude_settings}: {e}")
+else:
+    data = {}
+
+if not isinstance(data, dict):
+    raise SystemExit("Claude settings.json is not an object")
+
+env = data.setdefault("env", {})
+
+for key in (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+):
+    env[key] = proxy
+
+claude_settings.write_text(
+    json.dumps(data, indent=2) + "\n"
+)
+
+# -------------------------------------------------
+# Codex
+# -------------------------------------------------
+
+codex_dir = home / ".codex"
+codex_dir.mkdir(exist_ok=True)
+
+codex_env = codex_dir / ".env"
+codex_backup = codex_dir / ".env.before-workproxy"
+
+if codex_env.exists() and not codex_backup.exists():
+    shutil.copy2(codex_env, codex_backup)
+
+lines = []
+
+if codex_env.exists():
+    lines = codex_env.read_text().splitlines()
+
+proxy_keys = {
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+}
+
+# Remove old proxy definitions and old managed markers.
+clean = []
+
+inside_old_block = False
+
+for line in lines:
+    stripped = line.strip()
+
+    if stripped in {
+        "# >>> SWVPN MANAGED PROXY >>>",
+        "# >>> WORKPROXY MANAGED PROXY >>>",
+    }:
+        inside_old_block = True
+        continue
+
+    if stripped in {
+        "# <<< SWVPN MANAGED PROXY <<<",
+        "# <<< WORKPROXY MANAGED PROXY <<<",
+    }:
+        inside_old_block = False
+        continue
+
+    if inside_old_block:
+        continue
+
+    if "=" in stripped and not stripped.startswith("#"):
+        key = stripped.split("=", 1)[0].strip()
+
+        if key in proxy_keys:
+            continue
+
+    clean.append(line)
+
+while clean and clean[-1] == "":
+    clean.pop()
+
+if clean:
+    clean.append("")
+
+clean += [
+    "# >>> WORKPROXY MANAGED PROXY >>>",
+    f"HTTP_PROXY={proxy}",
+    f"HTTPS_PROXY={proxy}",
+    f"ALL_PROXY={proxy}",
+    f"http_proxy={proxy}",
+    f"https_proxy={proxy}",
+    f"all_proxy={proxy}",
+    "# <<< WORKPROXY MANAGED PROXY <<<",
+]
+
+codex_env.write_text("\n".join(clean) + "\n")
+codex_env.chmod(0o600)
+claude_settings.chmod(0o600)
+
+# Diagnostic state
+state = home / ".workproxy"
+state.mkdir(exist_ok=True)
+
+(state / "profile").write_text(sys.argv[2] + "\n")
+(state / "port").write_text(port + "\n")
+(home / ".swvpn").mkdir(exist_ok=True)
+(home / ".swvpn" / "enabled").touch()
+(state / "proxy").write_text(proxy + "\n")
+
+print(f"Claude proxy: {proxy}")
+print(f"Codex proxy:  {proxy}")
+PY
+}
+
+start_initial_proxy() {
+
+    if ! socks_up; then
+        echo "Start the selected tunnel first: swvpn on"
+        return 1
+    fi
+    ensure_bridge || return 1
+
+    #
+    # Idempotent: existing healthy master wins.
+    #
+    if master_up && [ -s "$PORTFILE" ]; then
+
+        port="$(cat "$PORTFILE")"
+
+        echo "Work proxy is already running."
+        echo "Server port: $port"
+
+        configure_remote "$port" || return 1
+
+        return 0
+    fi
+
+    #
+    # Stale local state is harmless.
+    #
+    rm -f "$SOCKET" "$PORTFILE"
+
+    ensure_auth || {
+        echo "ERROR: Work-server SSH authentication failed."
+        return 1
+    }
+
+    echo "Starting dedicated SSH connection..."
+    local domain="gui/$(id -u)" label="local.workproxy"
+    if ! /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
+        /bin/launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/$label.plist" || return 1
+    fi
+    /bin/launchctl kickstart "$domain/$label" || return 1
+    for i in {1..60}; do
+        master_up && break
+        /bin/sleep 0.25
+    done
+    if ! master_up; then
+        echo "ERROR: SSH control connection did not start."
+        return 1
+    fi
+
+    echo "Requesting a free server port..."
+
+    port="$(
+        ssh_work \
+            -S "$SOCKET" \
+            -O forward \
+            -R "${LOCAL_BRIDGE_HOST}:0:${LOCAL_BRIDGE_HOST}:${LOCAL_BRIDGE_PORT}" \
+            "$SSH_HOST"
+    )"
+
+    port="$(echo "$port" | tr -d '[:space:]')"
+
+    case "$port" in
+        ''|*[!0-9]*)
+            echo "ERROR: SSH did not return a valid allocated port:"
+            echo "  $port"
+
+            ssh_work \
+                -S "$SOCKET" \
+                -O exit \
+                "$SSH_HOST" \
+                >/dev/null 2>&1 || true
+
+            rm -f "$SOCKET" "$PORTFILE"
+
+            return 1
+            ;;
+    esac
+
+    echo "$port" > "$PORTFILE"
+
+    echo "Server allocated port: $port"
+
+    configure_remote "$port" || {
+        echo "ERROR: Could not configure Claude/Codex."
+
+        ssh_work \
+            -S "$SOCKET" \
+            -O exit \
+            "$SSH_HOST" \
+            >/dev/null 2>&1 || true
+
+        rm -f "$SOCKET" "$PORTFILE"
+
+        return 1
+    }
+
+    echo
+
+    echo "Work proxy is ON (server $PROFILE)."
+    echo "Server proxy: http://127.0.0.1:$port"
+
+    if socks_up; then
+        echo "Mac SWVPN: ON"
+    else
+        echo "Mac SWVPN: OFF"
+        echo "Claude/Codex are configured, but currently fail-closed."
+    fi
+}
+
+valid_port() {
+    [[ "$1" == <-> ]] && (( $1 >= 1024 && $1 <= 65535 ))
+}
+
+expected_ip() {
+    python3 "$HOME/.swvpn/bin/swvpn_config.py" validate "$HOME/.config/swvpn/.env" "$PROFILE" || return 1
+    case "$PROFILE" in
+        76) echo "$EXIT_IP_76" ;;
+        87) echo "$EXIT_IP_87" ;;
+        *) echo "Unknown exit profile; refusing a misleading health check." >&2; return 1 ;;
+    esac
+}
+
+ensure_recovery() {
+    [ -x "$RECOVERY" ] && [ -f "$RECOVERY_PLIST" ] || {
+        echo "Recovery files missing; existing tunnel left untouched." >&2
+        return 1
+    }
+    local saved_port="$(cat "$PORTFILE" 2>/dev/null)"
+    valid_port "$saved_port" || { echo "Invalid saved remote port; unchanged." >&2; return 1; }
+    touch "$RECOVERY_ENABLED"
+    local domain="gui/$(id -u)"
+    if /bin/launchctl print "$domain/$RECOVERY_LABEL" 2>/dev/null | /usr/bin/grep -q 'state = running'; then
+        return 0
+    fi
+    if ! /bin/launchctl print "$domain/$RECOVERY_LABEL" >/dev/null 2>&1; then
+        /bin/launchctl bootstrap "$domain" "$RECOVERY_PLIST" || return 1
+    fi
+    /bin/launchctl kickstart "$domain/$RECOVERY_LABEL" || return 1
+}
+
+start_proxy() {
+    python3 "$HOME/.swvpn/bin/swvpn_config.py" validate "$HOME/.config/swvpn/.env" "$PROFILE" || return 1
+    socks_up || { echo "Start the selected tunnel first: swvpn on" >&2; return 1; }
+    ensure_bridge || return 1
+    local port="$(cat "$PORTFILE" 2>/dev/null)"
+    if [ -n "$port" ]; then
+        valid_port "$port" || { echo "Saved port is invalid; no changes made." >&2; return 1; }
+        if ! master_up; then
+            # Recreate the saved forward, never allocate a different port here.
+            ensure_auth || return 1
+            ensure_recovery || return 1
+            for i in {1..30}; do
+                master_up && break
+                /bin/sleep 0.5
+            done
+            master_up || { echo "Reconnecting on saved port $port; inspect recovery.log." >&2; return 1; }
+        fi
+        configure_remote "$port" || return 1
+        ensure_recovery || return 1
+        echo "Work proxy recovery enabled; stable server port: $port"
+        return 0
+    fi
+    if master_up; then
+        echo "Existing SSH master has no saved port; refusing to replace it." >&2
+        return 1
+    fi
+    # Only the first-ever connection allocates a free port using the old code.
+    start_initial_proxy || return 1
+    ensure_recovery
+}
+
+stop_proxy() {
+    # Disable recovery before closing SSH so intentional off never reconnects.
+    rm -f "$RECOVERY_ENABLED"
+    /bin/launchctl bootout "gui/$(id -u)/$RECOVERY_LABEL" >/dev/null 2>&1 || true
+    if master_up; then
+        ssh_work -S "$SOCKET" -O exit "$SSH_HOST" >/dev/null 2>&1 || true
+    fi
+    echo "Work proxy SSH tunnel and recovery are OFF."
+    echo "Saved port retained; Claude/Codex remain pointed at the stopped proxy."
+}
+
+show_status() {
+    local port="$(cat "$PORTFILE" 2>/dev/null)" ip expected
+    echo "=== Work Proxy: server $PROFILE ==="
+    printf "Mac SOCKS :$SOCKS_PORT: "
+    socks_up && echo UP || echo DOWN
+    printf "HTTP bridge :$LOCAL_BRIDGE_PORT: "
+    bridge_up && echo UP || echo DOWN
+    if [ -f "$RECOVERY_ENABLED" ]; then
+        if /bin/launchctl print "gui/$(id -u)/$RECOVERY_LABEL" 2>/dev/null | /usr/bin/grep -q 'state = running'; then
+            echo "Recovery:           RUNNING"
+        else
+            echo "Recovery:           ENABLED BUT NOT RUNNING"
+        fi
+    else
+        echo "Recovery:           OFF"
+    fi
+    if ! master_up; then
+        echo "Reverse SSH:        DOWN"
+        echo "End-to-end:         UNAVAILABLE"
+        return 1
+    fi
+    echo "Reverse SSH:        UP"
+    valid_port "$port" || { echo "Server port:        INVALID / UNKNOWN"; return 1; }
+    echo "Server port:        $port"
+    if ! socks_up || ! bridge_up; then
+        echo "End-to-end:         UNAVAILABLE (local proxy down)"
+        return 1
+    fi
+    expected="$(expected_ip)" || return 1
+    if ip="$("$RECOVERY" probe "$port" "$expected")"; then
+        echo "End-to-end:         HEALTHY"
+        echo "Exit IP:            $ip"
+    else
+        echo "End-to-end:         FAILED (SSH, proxy, or test endpoint)"
+        return 1
+    fi
+}
+
+test_proxy() {
+    show_status
+}
+
+case "${1:-}" in
+
+    on)
+        start_proxy
+        ;;
+
+    off)
+        stop_proxy
+        ;;
+
+    restart)
+        stop_proxy
+        start_proxy
+        ;;
+
+    status)
+        show_status
+        ;;
+
+    test)
+        test_proxy
+        ;;
+
+    *)
+        echo "Usage:"
+        echo "  swvpn work on"
+        echo "  swvpn work off"
+        echo "  swvpn work restart"
+        echo "  swvpn work status"
+        echo "  swvpn work test"
+        exit 1
+        ;;
+esac

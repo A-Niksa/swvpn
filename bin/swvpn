@@ -1,0 +1,935 @@
+#!/bin/bash
+
+# SWVPN for macOS
+# Opens an SSH SOCKS tunnel, then enables the macOS SOCKS proxy for one
+# network service. A supervisor retries dropped SSH connections and warns
+# when the tunnel or proxy settings are unhealthy.
+
+set -uo pipefail
+export LC_ALL=C
+
+SWVPN_VERSION="2.0.3"
+SWVPN_SELF="$0"
+case "$SWVPN_SELF" in
+    /*) ;;
+    *) SWVPN_SELF="$(command -v -- "$SWVPN_SELF" 2>/dev/null || /usr/bin/printf '%s' "$SWVPN_SELF")" ;;
+esac
+
+SWVPN_STATE_DIR="${HOME}/Library/Application Support/SWVPN"
+SWVPN_CONFIG_DIR="${HOME}/.config/swvpn"
+SWVPN_CONFIG_FILE="${SWVPN_CONFIG_DIR}/.env"
+SWVPN_SELECTION_FILE="${SWVPN_CONFIG_DIR}/selection"
+SWVPN_DESIRED_FILE="${SWVPN_STATE_DIR}/desired"
+SWVPN_ENABLED_FILE="${SWVPN_STATE_DIR}/proxy-enabled"
+SWVPN_BACKUP_FILE="${SWVPN_STATE_DIR}/proxy-backup"
+SWVPN_SUPERVISOR_PID_FILE="${SWVPN_STATE_DIR}/supervisor.pid"
+SWVPN_SSH_PID_FILE="${SWVPN_STATE_DIR}/ssh.pid"
+SWVPN_LOG_FILE="${SWVPN_STATE_DIR}/swvpn.log"
+SWVPN_HEALTH_FILE="${SWVPN_STATE_DIR}/health"
+SWVPN_LOCK_DIR="${SWVPN_STATE_DIR}/command.lock"
+SWVPN_NOTIFIER_APP="${HOME}/Applications/SWVPN Notifier.app"
+SWVPN_NOTIFIER_ID="local.swvpn.notifier"
+SWVPN_NOTIFIER_EXEC="${SWVPN_NOTIFIER_APP}/Contents/MacOS/swvpn-notifier"
+
+# Parse literal .env values; configuration never executes shell commands.
+SOCKS_HOST="127.0.0.1"
+SOCKS_PORT="9090"
+SWVPN_CONFIG_LOADER="${HOME}/.swvpn/bin/swvpn_config.py"
+configuration="$(python3 "$SWVPN_CONFIG_LOADER" shell "$SWVPN_CONFIG_FILE")" || exit 1
+eval "$configuration"
+if [ -r "$SWVPN_SELECTION_FILE" ]; then
+    IFS= read -r selected < "$SWVPN_SELECTION_FILE"
+    case "$selected" in 76|87) SELECTED_SERVER="$selected" ;; *) printf 'Invalid saved selection\n' >&2; exit 1 ;; esac
+fi
+SSH_HOST="swvpn-exit-$SELECTED_SERVER"
+mkdir -p "$SWVPN_STATE_DIR"
+
+SWVPN_ACTIVE_FILE="${SWVPN_STATE_DIR}/active.conf"
+SWVPN_WORKPROXY="${HOME}/.swvpn/bin/workproxy"
+CONFIGURED_SERVER="$SELECTED_SERVER"
+case "${1:-help}" in
+    config|list|help|-h|--help) ;;
+    *) if [ -e "$SWVPN_DESIRED_FILE" ] && [ -r "$SWVPN_ACTIVE_FILE" ]; then . "$SWVPN_ACTIVE_FILE"; fi ;;
+esac
+
+server_ip() {
+    case "${1:-$SELECTED_SERVER}" in 76) printf '%s' "$EXIT_IP_76" ;; 87) printf '%s' "$EXIT_IP_87" ;; esac
+}
+
+work_start() {
+    [ "$WORKPROXY_ENABLED" = yes ] || return 0
+    if "$SWVPN_WORKPROXY" on && "$SWVPN_WORKPROXY" test; then
+        notify "SWVPN work server connected" "Claude/Codex on $WORK_SSH_HOST now use $(server_ip)."
+    else
+        printf 'Mac VPN is connected; work-server setup failed. Retry: swvpn work on\n' >&2
+        notify "SWVPN work server unavailable" "Mac VPN is connected. Retry the remote route with swvpn work on."
+    fi
+    return 0
+}
+
+cmd_config() {
+    local choice="${1:-}" selected
+    if [ -z "$choice" ]; then
+        printf 'Selected server: %s (%s)\n\n' "$CONFIGURED_SERVER" "$(server_ip "$CONFIGURED_SERVER")"
+        printf '  1) %s (profile 76)\n  2) %s (profile 87)\n\n' "$EXIT_IP_76" "$EXIT_IP_87"
+        printf 'Choose 1 or 2 (Enter keeps current): '
+        IFS= read -r choice || return 1
+        [ -n "$choice" ] || return 0
+    fi
+    case "$choice" in
+        1|76) selected=76 ;;
+        2|87) selected=87 ;;
+        *) printf 'Choose 1 or 2.\n' >&2; return 2 ;;
+    esac
+    acquire_lock
+    /bin/mkdir -p "$SWVPN_CONFIG_DIR"
+    printf '%s\n' "$selected" > "$SWVPN_SELECTION_FILE.tmp"
+    /bin/chmod 0600 "$SWVPN_SELECTION_FILE.tmp"
+    /bin/mv "$SWVPN_SELECTION_FILE.tmp" "$SWVPN_SELECTION_FILE"
+    printf 'Selected: %s.\n' "$(server_ip "$selected")"
+    if [ -e "$SWVPN_DESIRED_FILE" ] && listener_is_up; then
+        printf 'The current connection stays on. Apply your choice with: swvpn off && swvpn on\n'
+    else
+        printf 'Connect when ready: swvpn on\n'
+    fi
+    notify "SWVPN server selected" "Selected $(server_ip "$selected"). Saved for the next manual connection." || true
+}
+
+cmd_list() {
+    printf '%-10s %s\n' PROFILE EXPECTED_EXIT_IP
+    printf '%-10s %s\n' 76 "$EXIT_IP_76"
+    printf '%-10s %s\n' 87 "$EXIT_IP_87"
+    printf 'Selected: %s\n' "$(server_ip "$CONFIGURED_SERVER")"
+}
+
+timestamp() {
+    /bin/date '+%Y-%m-%d %H:%M:%S'
+}
+
+log() {
+    /usr/bin/printf '[%s] %s\n' "$(timestamp)" "$*" >> "$SWVPN_LOG_FILE"
+}
+
+notify() {
+    local title="$1"
+    local message="$2"
+    if [ -x "$SWVPN_NOTIFIER_EXEC" ] &&
+        "$SWVPN_NOTIFIER_EXEC" "$title" "$message" >> "$SWVPN_LOG_FILE" 2>&1; then
+        return 0
+    fi
+    log "WARNING: SWVPN Notifier could not deliver: ${title}: ${message}"
+    return 1
+}
+
+die() {
+    /usr/bin/printf 'Error: %s\n' "$*" >&2
+    notify "SWVPN" "$*"
+    exit 1
+}
+
+pid_is_running() {
+    local pid="${1:-}"
+    [ -n "$pid" ] && /bin/kill -0 "$pid" 2>/dev/null
+}
+
+ssh_command_is_ours() {
+    # Match supervised SWVPN SSH invocations, independent of the selected IP.
+    # This lets off stop a migrated tunnel even after the configuration changes.
+    case "$1" in
+        '/usr/bin/ssh -N -o BatchMode=yes '*|'/usr/bin/ssh -N -o BatchMode=yes')
+            case "$1" in
+                *' swvpn-socks'|*' swvpn-exit-76'|*' swvpn-exit-87'|*' swvpn-87-socks') return 0 ;;
+            esac ;;
+    esac
+    return 1
+}
+
+owned_listener_pid() {
+    local pid
+    pid="$(/usr/sbin/lsof -nP -a -u "$(/usr/bin/id -un)" -iTCP:"$SOCKS_PORT" -sTCP:LISTEN -t 2>/dev/null | /usr/bin/sort -u)"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    pid_is_ours "$pid" ssh || return 1
+    printf '%s' "$pid"
+}
+
+retire_orphan_listener() {
+    local pid i=0
+    listener_is_up || return 0
+    pid="$(owned_listener_pid)" || return 1
+    log "Retiring stale SWVPN SSH listener (PID $pid)."
+    /bin/kill "$pid" 2>/dev/null || return 1
+    while listener_is_up && [ "$i" -lt 30 ]; do
+        /bin/sleep 0.1
+        i=$((i + 1))
+    done
+    ! listener_is_up
+}
+
+pid_is_ours() {
+    local pid="${1:-}"
+    local kind="$2"
+    local process_command
+    pid_is_running "$pid" || return 1
+    process_command="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+    case "$kind" in
+        supervisor) case "$process_command" in *swvpn*'_supervise'*) return 0 ;; esac ;;
+        ssh)        ssh_command_is_ours "$process_command" && return 0 ;;
+    esac
+    return 1
+}
+
+read_pid() {
+    local path="$1"
+    [ -r "$path" ] && /bin/cat "$path" 2>/dev/null || true
+}
+
+listener_is_up() {
+    /usr/bin/nc -z -w 1 "$SOCKS_HOST" "$SOCKS_PORT" >/dev/null 2>&1
+}
+
+proxy_value() {
+    local key="$1"
+    /usr/sbin/networksetup -getsocksfirewallproxy "$NETWORK_SERVICE" 2>/dev/null |
+        /usr/bin/awk -F':' -v wanted="$key" '$1 == wanted {sub(/^[[:space:]]*/, "", $2); print $2; exit}'
+}
+
+proxy_matches() {
+    [ "$(proxy_value Enabled)" = "Yes" ] &&
+        [ "$(proxy_value Server)" = "$SOCKS_HOST" ] &&
+        [ "$(proxy_value Port)" = "$SOCKS_PORT" ]
+}
+
+network_service_exists() {
+    /usr/sbin/networksetup -listallnetworkservices 2>/dev/null |
+        /usr/bin/sed '1d; s/^\*//' |
+        /usr/bin/grep -Fxq "$NETWORK_SERVICE"
+}
+
+proxy_is_swvpn_endpoint() {
+    [ "$1" = "$SOCKS_HOST" ] && [ "$2" = "$SOCKS_PORT" ]
+}
+
+backup_is_valid() {
+    local enabled server port authenticated
+    [ -r "$SWVPN_BACKUP_FILE" ] || return 1
+    enabled="$(backup_line 1)"
+    server="$(backup_line 2)"
+    port="$(backup_line 3)"
+    authenticated="$(backup_line 4)"
+    case "$enabled" in Yes|No) ;; *) return 1 ;; esac
+    case "$authenticated" in 0|No|'') ;; *) return 1 ;; esac
+    case "$port" in
+        '') [ "$enabled" = No ] || return 1 ;;
+        *[!0-9]*) return 1 ;;
+        *) [ "$port" -ge 0 ] && [ "$port" -le 65535 ] || return 1 ;;
+    esac
+    if [ "$enabled" = Yes ]; then
+        [ -n "$server" ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    fi
+}
+
+save_proxy_backup() {
+    local enabled server port authenticated temporary
+    enabled="$(proxy_value Enabled)"
+    server="$(proxy_value Server)"
+    port="$(proxy_value Port)"
+    authenticated="$(proxy_value 'Authenticated Proxy Enabled')"
+    case "$enabled" in Yes|No) ;; *) return 1 ;; esac
+    if proxy_is_swvpn_endpoint "$server" "$port"; then
+        case "$authenticated" in 0|No|'')
+            # A leftover SWVPN proxy is not a genuine pre-SWVPN setting.
+            # Retain an earlier usable baseline instead of overwriting it.
+            if backup_is_valid && { [ "$(backup_line 1)" = No ] ||
+                ! proxy_is_swvpn_endpoint "$(backup_line 2)" "$(backup_line 3)"; }; then
+                return 0
+            fi
+            enabled=No
+            authenticated=0
+            ;;
+        esac
+    fi
+    temporary="$(/usr/bin/mktemp "${SWVPN_BACKUP_FILE}.tmp.XXXXXX")" || return 1
+    if ! {
+        /usr/bin/printf '%s\n' "$enabled" "$server" "$port" "$authenticated" > "$temporary" &&
+        /bin/chmod 0600 "$temporary" &&
+        /bin/mv -f "$temporary" "$SWVPN_BACKUP_FILE"
+    }; then
+        /bin/rm -f "$temporary"
+        return 1
+    fi
+}
+
+backup_line() {
+    /usr/bin/sed -n "${1}p" "$SWVPN_BACKUP_FILE" 2>/dev/null
+}
+
+enable_proxy() {
+    /usr/bin/sudo /usr/sbin/networksetup -setsocksfirewallproxy \
+        "$NETWORK_SERVICE" "$SOCKS_HOST" "$SOCKS_PORT" off >/dev/null
+    /usr/bin/sudo /usr/sbin/networksetup -setsocksfirewallproxystate \
+        "$NETWORK_SERVICE" on >/dev/null
+}
+
+restore_proxy() {
+    local old_enabled old_server old_port
+    if backup_is_valid; then
+        old_enabled="$(backup_line 1)"
+        old_server="$(backup_line 2)"
+        old_port="$(backup_line 3)"
+        # Guard existing bad backups too; never enable our own stopped tunnel.
+        if proxy_is_swvpn_endpoint "$old_server" "$old_port"; then
+            old_enabled=No
+        fi
+        if [ -n "$old_server" ] && [ -n "$old_port" ] && [ "$old_port" != 0 ]; then
+            /usr/bin/sudo /usr/sbin/networksetup -setsocksfirewallproxy \
+                "$NETWORK_SERVICE" "$old_server" "$old_port" off || return 1
+        fi
+        if [ "$old_enabled" = Yes ]; then
+            /usr/bin/sudo /usr/sbin/networksetup -setsocksfirewallproxystate \
+                "$NETWORK_SERVICE" on || return 1
+        else
+            /usr/bin/sudo /usr/sbin/networksetup -setsocksfirewallproxystate \
+                "$NETWORK_SERVICE" off || return 1
+        fi
+    elif proxy_matches; then
+        # Missing/corrupt metadata may only disable the proxy we own.
+        /usr/bin/sudo /usr/sbin/networksetup -setsocksfirewallproxystate \
+            "$NETWORK_SERVICE" off || return 1
+    fi
+}
+
+healthcheck() {
+    [ "$HEALTHCHECK_URL" = "off" ] && return 0
+    local check_url="${1:-$HEALTHCHECK_URL}"
+    local curl_error curl_status
+    if curl_error="$(/usr/bin/curl -fsS \
+        --noproxy "" --socks5-hostname "${SOCKS_HOST}:${SOCKS_PORT}" \
+        --connect-timeout 5 --max-time 12 \
+        --output /dev/null -- "$check_url" 2>&1)"; then
+        return 0
+    else
+        curl_status=$?
+    fi
+    curl_error="${curl_error//$'\n'/ }"
+    log "SOCKS health check failed for ${check_url} (curl exit ${curl_status}): ${curl_error:-no error message}"
+    return "$curl_status"
+}
+
+traffic_is_healthy() {
+    healthcheck && return 0
+    log "Confirming traffic failure against a second site."
+    healthcheck "$HEALTHCHECK_FALLBACK_URL"
+}
+
+set_health() {
+    /usr/bin/printf '%s\n' "$1" > "${SWVPN_HEALTH_FILE}.$$"
+    /bin/mv -f "${SWVPN_HEALTH_FILE}.$$" "$SWVPN_HEALTH_FILE"
+}
+
+acquire_lock() {
+    if ! /bin/mkdir "$SWVPN_LOCK_DIR" 2>/dev/null; then
+        die "Another SWVPN command is already running."
+    fi
+    trap 'rmdir "$SWVPN_LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+}
+
+stop_pid_file() {
+    local path="$1"
+    local kind="$2"
+    local pid
+    pid="$(read_pid "$path")"
+    if pid_is_ours "$pid" "$kind"; then
+        /bin/kill "$pid" 2>/dev/null || true
+        local i=0
+        while pid_is_ours "$pid" "$kind" && [ "$i" -lt 20 ]; do
+            /bin/sleep 0.1
+            i=$((i + 1))
+        done
+        pid_is_ours "$pid" "$kind" && /bin/kill -9 "$pid" 2>/dev/null || true
+    fi
+    /bin/rm -f "$path"
+}
+
+supervisor_cleanup() {
+    local child
+    child="$(read_pid "$SWVPN_SSH_PID_FILE")"
+    if pid_is_ours "$child" ssh; then
+        /bin/kill "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    /bin/rm -f "$SWVPN_SSH_PID_FILE" "$SWVPN_SUPERVISOR_PID_FILE" "$SWVPN_HEALTH_FILE"
+}
+
+cmd_supervise() {
+    local child exit_code proxy_bad=0 health_bad=0
+    local retry_delay=3 last_health=0 now=0 started_at=0
+    local had_disconnect=0 last_disconnect_notice=0
+
+    trap 'supervisor_cleanup; exit 0' INT TERM EXIT
+    /usr/bin/printf '%s\n' "$$" > "$SWVPN_SUPERVISOR_PID_FILE"
+    log "Supervisor started."
+
+    while [ -e "$SWVPN_DESIRED_FILE" ]; do
+        set_health reconnecting
+        last_health=0
+        started_at="$(/bin/date +%s)"
+        health_bad=0
+        log "Starting SSH tunnel through host ${SSH_HOST}."
+        /usr/bin/ssh -N -o BatchMode=yes -o ControlMaster=no -o ExitOnForwardFailure=yes -D "${SOCKS_HOST}:${SOCKS_PORT}" "$SSH_HOST" >> "$SWVPN_LOG_FILE" 2>&1 &
+        child=$!
+        /usr/bin/printf '%s\n' "$child" > "$SWVPN_SSH_PID_FILE"
+
+        while [ -e "$SWVPN_DESIRED_FILE" ] && pid_is_running "$child"; do
+            if [ "$HEALTHCHECK_URL" = "off" ] && listener_is_up; then
+                set_health unverified
+            fi
+            if [ -e "$SWVPN_ENABLED_FILE" ]; then
+                if proxy_matches; then
+                    if [ "$proxy_bad" -eq 1 ]; then
+                        notify "SWVPN restored" "The macOS SOCKS proxy setting is correct again."
+                        log "Proxy setting recovered."
+                    fi
+                    proxy_bad=0
+                else
+                    if [ "$proxy_bad" -eq 0 ]; then
+                        notify "Proxy bypass risk" "The macOS SOCKS proxy was disabled or changed. Traffic may be direct. Run: swvpn on"
+                        log "WARNING: macOS SOCKS proxy setting is missing or changed."
+                    fi
+                    proxy_bad=1
+                fi
+
+                now="$(/bin/date +%s)"
+                if [ "$HEALTHCHECK_URL" != "off" ] &&
+                    ( listener_is_up || [ $((now - started_at)) -ge 15 ] ) &&
+                    [ $((now - last_health)) -ge "$HEALTHCHECK_INTERVAL" ]; then
+                    last_health="$now"
+                    if traffic_is_healthy; then
+                        set_health healthy
+                        if [ "$health_bad" -gt 0 ] || [ "$had_disconnect" -eq 1 ]; then
+                            notify "SWVPN recovered" "Traffic is flowing through the SOCKS tunnel again."
+                            log "SOCKS health check recovered."
+                        fi
+                        health_bad=0
+                        had_disconnect=0
+                        retry_delay=3
+                    else
+                        set_health unhealthy
+                        health_bad=$((health_bad + 1))
+                        if [ "$health_bad" -ge 2 ]; then
+                            log "Two consecutive traffic checks failed at both sites; restarting SSH tunnel."
+                            notify "SWVPN reconnecting" "Traffic checks failed at both sites. Reconnecting the SSH tunnel automatically." || true
+                            set_health reconnecting
+                            stop_pid_file "$SWVPN_SSH_PID_FILE" ssh
+                            break
+                        fi
+                    fi
+                fi
+            fi
+            /bin/sleep 3
+        done
+
+        if [ ! -e "$SWVPN_DESIRED_FILE" ]; then
+            pid_is_ours "$child" ssh && /bin/kill "$child" 2>/dev/null || true
+            wait "$child" 2>/dev/null || true
+            break
+        fi
+
+        wait "$child" 2>/dev/null
+        exit_code=$?
+        /bin/rm -f "$SWVPN_SSH_PID_FILE"
+        had_disconnect=1
+        set_health reconnecting
+        now="$(/bin/date +%s)"
+        if [ $((now - last_disconnect_notice)) -ge 300 ]; then
+            notify "SWVPN tunnel disconnected" "SSH exited (status ${exit_code}). The SOCKS setting remains enabled; retrying automatically."
+            last_disconnect_notice="$now"
+        fi
+        log "SSH tunnel exited with status ${exit_code}; retrying in ${retry_delay}s."
+        /bin/sleep "$retry_delay"
+        if [ "$retry_delay" -lt 30 ]; then
+            retry_delay=$((retry_delay * 2))
+            [ "$retry_delay" -gt 30 ] && retry_delay=30
+        fi
+    done
+
+    log "Supervisor stopped."
+}
+
+cmd_on() {
+    local supervisor_pid i
+    python3 "$SWVPN_CONFIG_LOADER" validate "$SWVPN_CONFIG_FILE" "$SELECTED_SERVER" || return 1
+    acquire_lock
+    network_service_exists || die "Network service '${NETWORK_SERVICE}' does not exist. Edit ${SWVPN_CONFIG_FILE}."
+
+    supervisor_pid="$(read_pid "$SWVPN_SUPERVISOR_PID_FILE")"
+    if [ -e "$SWVPN_DESIRED_FILE" ] && pid_is_ours "$supervisor_pid" supervisor; then
+        if proxy_matches && listener_is_up; then
+            /usr/bin/printf 'SWVPN is already on (%s).\n' "$(server_ip)"
+            work_start
+            return 0
+        fi
+        if listener_is_up; then
+            /usr/bin/sudo -v || die "Administrator authorization was cancelled."
+            enable_proxy || die "Could not repair the macOS SOCKS proxy setting."
+            : > "$SWVPN_ENABLED_FILE"
+            /usr/bin/printf 'SWVPN setting was repaired.\n'
+            notify "SWVPN repaired" "The macOS SOCKS proxy was enabled again."
+            work_start
+            return 0
+        fi
+        die "The SSH tunnel is reconnecting. Run 'swvpn status' or 'swvpn logs'."
+    fi
+
+    # Validate and obtain administrator access before retiring any live tunnel.
+    if listener_is_up && ! owned_listener_pid >/dev/null; then
+        die "${SOCKS_HOST}:${SOCKS_PORT} is in use by a process outside SWVPN."
+    fi
+    /usr/bin/ssh -G "$SSH_HOST" >/dev/null 2>&1 ||
+        die "SSH host '${SSH_HOST}' is not valid. Update ~/.ssh/config first."
+    /usr/bin/sudo -v || die "Administrator authorization was cancelled."
+    save_proxy_backup || die "Could not read the current SOCKS proxy setting."
+    case "$(backup_line 4)" in
+    1|Yes)
+        /bin/rm -f "$SWVPN_BACKUP_FILE"
+        die "An authenticated SOCKS proxy is configured; it cannot be restored without its password."
+        ;;
+    esac
+
+    /bin/rm -f "$SWVPN_DESIRED_FILE" "$SWVPN_ENABLED_FILE"
+    stop_pid_file "$SWVPN_SSH_PID_FILE" ssh
+    stop_pid_file "$SWVPN_SUPERVISOR_PID_FILE" supervisor
+    retire_orphan_listener || die "Could not retire the stale SWVPN listener. No unknown process was stopped."
+    : > "$SWVPN_DESIRED_FILE"
+
+    (umask 077
+     printf '%s\n' "$configuration" > "$SWVPN_ACTIVE_FILE"
+     printf 'SELECTED_SERVER=%q\nSSH_HOST=%q\n' "$SELECTED_SERVER" "$SSH_HOST" >> "$SWVPN_ACTIVE_FILE")
+    local domain="gui/$(/usr/bin/id -u)" label="local.swvpn"
+    if ! /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
+        /bin/launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/$label.plist" || die "Could not load SWVPN supervisor."
+    fi
+    /bin/launchctl kickstart "$domain/$label" || die "Could not start SWVPN supervisor."
+    supervisor_pid="$(read_pid "$SWVPN_SUPERVISOR_PID_FILE")"
+
+    i=0
+    while ! listener_is_up && [ "$i" -lt 60 ]; do
+        supervisor_pid="$(read_pid "$SWVPN_SUPERVISOR_PID_FILE")"
+        if [ "$i" -gt 3 ] && ! pid_is_running "$supervisor_pid"; then
+            break
+        fi
+        /bin/sleep 0.5
+        i=$((i + 1))
+    done
+
+    if ! listener_is_up; then
+        /bin/rm -f "$SWVPN_DESIRED_FILE" "$SWVPN_ENABLED_FILE"
+        stop_pid_file "$SWVPN_SUPERVISOR_PID_FILE" supervisor
+        restore_proxy || true
+        /bin/rm -f "$SWVPN_BACKUP_FILE"
+        die "SSH tunnel did not open within 30 seconds. Run 'swvpn logs'."
+    fi
+
+    if ! traffic_is_healthy; then
+        /bin/rm -f "$SWVPN_DESIRED_FILE" "$SWVPN_ENABLED_FILE"
+        stop_pid_file "$SWVPN_SUPERVISOR_PID_FILE" supervisor
+        /bin/rm -f "$SWVPN_BACKUP_FILE" "$SWVPN_ACTIVE_FILE"
+        die "Selected server failed its internet check. The macOS proxy was not changed."
+    fi
+    if ! enable_proxy; then
+        /bin/rm -f "$SWVPN_DESIRED_FILE" "$SWVPN_ENABLED_FILE"
+        stop_pid_file "$SWVPN_SUPERVISOR_PID_FILE" supervisor
+        restore_proxy || true
+        /bin/rm -f "$SWVPN_BACKUP_FILE"
+        die "Could not enable the macOS SOCKS proxy."
+    fi
+    : > "$SWVPN_ENABLED_FILE"
+
+    if traffic_is_healthy; then
+        /usr/bin/printf 'SWVPN is ON. SOCKS traffic is using %s via %s.\n' "$SSH_HOST" "$NETWORK_SERVICE"
+        notify "SWVPN connected" "The SSH SOCKS tunnel is healthy and the macOS proxy is enabled."
+    else
+        /usr/bin/printf 'SWVPN is ON, but the first external health check failed. Run: swvpn test\n'
+        notify "SWVPN warning" "The tunnel opened, but its external health check failed."
+    fi
+    log "Proxy enabled on ${NETWORK_SERVICE} through $(server_ip)."
+    work_start
+}
+
+cmd_off() {
+    acquire_lock
+    network_service_exists || die "Network service '${NETWORK_SERVICE}' does not exist."
+    /usr/bin/sudo -v || die "Administrator authorization was cancelled."
+
+    "$SWVPN_WORKPROXY" off || true
+
+    # Suppress monitoring warnings while intentionally restoring the old state.
+    /bin/rm -f "$SWVPN_ENABLED_FILE"
+    restore_proxy || die "Could not restore the previous SOCKS proxy setting."
+    /bin/rm -f "$SWVPN_DESIRED_FILE"
+    stop_pid_file "$SWVPN_SSH_PID_FILE" ssh
+    stop_pid_file "$SWVPN_SUPERVISOR_PID_FILE" supervisor
+    if listener_is_up; then
+        retire_orphan_listener || log "An unrelated listener remains on the SOCKS port; it was left alone."
+    fi
+    /bin/rm -f "$SWVPN_BACKUP_FILE" "$SWVPN_ACTIVE_FILE"
+
+    /usr/bin/printf 'SWVPN is OFF. The previous SOCKS proxy state was restored.\n'
+    notify "SWVPN disconnected" "The previous macOS SOCKS proxy state was restored."
+    log "Proxy disabled and prior state restored."
+}
+
+cmd_status() {
+    local health="unknown"
+    local supervisor_pid ssh_pid desired="no" listener="down" supervisor="stopped" tunnel="stopped"
+    supervisor_pid="$(read_pid "$SWVPN_SUPERVISOR_PID_FILE")"
+    ssh_pid="$(read_pid "$SWVPN_SSH_PID_FILE")"
+    [ -e "$SWVPN_DESIRED_FILE" ] && desired="yes"
+    listener_is_up && listener="listening"
+    pid_is_ours "$supervisor_pid" supervisor && supervisor="running (PID ${supervisor_pid})"
+    pid_is_ours "$ssh_pid" ssh && tunnel="running (PID ${ssh_pid})"
+
+    /usr/bin/printf 'Selected:      %s\n' "$(server_ip "$CONFIGURED_SERVER")"
+    /usr/bin/printf 'Active server: %s\n' "$(server_ip)"
+    /usr/bin/printf 'Desired:       %s\n' "$desired"
+    /usr/bin/printf 'Supervisor:    %s\n' "$supervisor"
+    /usr/bin/printf 'SSH tunnel:    %s\n' "$tunnel"
+    /usr/bin/printf 'SOCKS port:    %s:%s (%s)\n' "$SOCKS_HOST" "$SOCKS_PORT" "$listener"
+    /usr/bin/printf 'Network:       %s\n' "$NETWORK_SERVICE"
+    /usr/bin/printf 'macOS proxy:   enabled=%s server=%s port=%s\n' \
+        "$(proxy_value Enabled)" "$(proxy_value Server)" "$(proxy_value Port)"
+
+    [ ! -r "$SWVPN_HEALTH_FILE" ] || IFS= read -r health < "$SWVPN_HEALTH_FILE"
+    if [ "$desired" = "yes" ]; then
+        if [ "$supervisor" = "stopped" ] || ! proxy_matches; then
+            /usr/bin/printf 'Assessment:    UNHEALTHY — run: swvpn logs\n'
+        elif ! listener_is_up || [ "$health" = "reconnecting" ]; then
+            /usr/bin/printf 'Assessment:    reconnecting\n'
+        elif [ "$HEALTHCHECK_URL" = "off" ]; then
+            /usr/bin/printf 'Assessment:    traffic checks disabled\n'
+            return 0
+        elif traffic_is_healthy; then
+            /usr/bin/printf 'Assessment:    healthy (traffic verified)\n'
+            return 0
+        else
+            /usr/bin/printf 'Assessment:    UNHEALTHY — traffic checks failed\n'
+        fi
+        return 1
+    elif [ "$desired" = "no" ]; then
+        if listener_is_up; then
+            if owned_listener_pid >/dev/null; then
+                printf 'Assessment:    stale SWVPN tunnel — run swvpn on to replace it\n'
+            else
+                printf 'Assessment:    off; another process owns the SOCKS port\n'
+            fi
+        else
+            /usr/bin/printf 'Assessment:    off\n'
+        fi
+        return 0
+    else
+        /usr/bin/printf 'Assessment:    UNHEALTHY — run: swvpn logs\n'
+        return 1
+    fi
+}
+
+cmd_test() {
+    local exit_ip
+    if ! listener_is_up; then
+        die "SOCKS listener ${SOCKS_HOST}:${SOCKS_PORT} is down."
+    fi
+    exit_ip="$(/usr/bin/curl -fsS --noproxy "" --socks5-hostname "${SOCKS_HOST}:${SOCKS_PORT}" \
+        --connect-timeout 5 --max-time 15 https://api.ipify.org 2>/dev/null)" ||
+        die "Could not reach the internet through the SOCKS tunnel."
+    /usr/bin/printf 'SOCKS exit IP: %s\n' "$exit_ip"
+    if proxy_matches; then
+        /usr/bin/printf 'macOS proxy setting: correct\n'
+    else
+        /usr/bin/printf 'macOS proxy setting: WRONG OR DISABLED (traffic may bypass)\n' >&2
+        return 1
+    fi
+}
+
+cmd_logs() {
+    /usr/bin/tail -n 100 "$SWVPN_LOG_FILE" 2>/dev/null ||
+        /usr/bin/printf 'No logs yet.\n'
+}
+
+install_notifier_app() {
+    local temp_dir temp_app existing_id clang
+    temp_dir="$(/usr/bin/mktemp -d /tmp/swvpn-notifier.XXXXXX)" || return 1
+    temp_app="${temp_dir}/SWVPN Notifier.app"
+
+    clang="$(/usr/bin/xcrun --find clang 2>/dev/null || true)"
+    if [ -z "$clang" ] || [ ! -x "$clang" ]; then
+        /usr/bin/printf '%s\n' \
+            'The native notifier needs Apple Command Line Tools.' \
+            'Install them once with: xcode-select --install' >&2
+        /bin/rm -rf "$temp_dir"
+        return 1
+    fi
+
+    /bin/mkdir -p "${temp_app}/Contents/MacOS"
+    /bin/cat > "${temp_app}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>SWVPN Notifier</string>
+    <key>CFBundleExecutable</key>
+    <string>swvpn-notifier</string>
+    <key>CFBundleIdentifier</key>
+    <string>${SWVPN_NOTIFIER_ID}</string>
+    <key>CFBundleName</key>
+    <string>SWVPN Notifier</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${SWVPN_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>141</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>10.14</string>
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+    /bin/cat > "${temp_dir}/Notifier.m" <<'OBJC'
+#import <Foundation/Foundation.h>
+#import <UserNotifications/UserNotifications.h>
+
+static void Fail(NSString *message, int code) {
+    fprintf(stderr, "%s\n", message.UTF8String);
+    exit(code);
+}
+
+static UNNotificationSettings *ReadSettings(UNUserNotificationCenter *center) {
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    __block UNNotificationSettings *result = nil;
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        result = settings;
+        dispatch_semaphore_signal(semaphore);
+    }];
+    if (dispatch_semaphore_wait(semaphore,
+            dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+        Fail(@"Timed out reading notification permission.", 70);
+    }
+    if (result == nil) {
+        Fail(@"macOS returned no notification settings.", 70);
+    }
+    return result;
+}
+
+static NSString *StatusName(UNAuthorizationStatus status) {
+    switch (status) {
+        case UNAuthorizationStatusNotDetermined: return @"not-determined";
+        case UNAuthorizationStatusDenied: return @"denied";
+        case UNAuthorizationStatusAuthorized: return @"authorized";
+        case UNAuthorizationStatusProvisional: return @"provisional";
+        default: return [NSString stringWithFormat:@"unknown-%ld", (long)status];
+    }
+}
+
+static BOOL MayNotify(UNAuthorizationStatus status) {
+    return status == UNAuthorizationStatusAuthorized ||
+           status == UNAuthorizationStatusProvisional;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        NSArray<NSString *> *arguments = [[NSProcessInfo processInfo].arguments
+            subarrayWithRange:NSMakeRange(1, MAX(0, argc - 1))];
+        NSString *command = arguments.count > 0 ? arguments[0] : nil;
+
+        if ([command isEqualToString:@"--status"]) {
+            NSString *name = StatusName(ReadSettings(center).authorizationStatus);
+            printf("%s\n", name.UTF8String);
+            return ([name isEqualToString:@"authorized"] ||
+                    [name isEqualToString:@"provisional"]) ? 0 : 77;
+        }
+
+        if ([command isEqualToString:@"--request-permission"]) {
+            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+            __block BOOL granted = NO;
+            __block NSError *requestError = nil;
+            [center requestAuthorizationWithOptions:
+                    (UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                completionHandler:^(BOOL allowed, NSError *error) {
+                    granted = allowed;
+                    requestError = error;
+                    dispatch_semaphore_signal(semaphore);
+                }];
+            if (dispatch_semaphore_wait(semaphore,
+                    dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC)) != 0) {
+                Fail(@"Timed out waiting for notification permission.", 70);
+            }
+            if (requestError != nil) {
+                Fail([NSString stringWithFormat:@"Notification permission error: %@",
+                    requestError.localizedDescription], 70);
+            }
+            NSString *name = StatusName(ReadSettings(center).authorizationStatus);
+            printf("%s\n", name.UTF8String);
+            return (granted && ([name isEqualToString:@"authorized"] ||
+                    [name isEqualToString:@"provisional"])) ? 0 : 77;
+        }
+
+        UNAuthorizationStatus status = ReadSettings(center).authorizationStatus;
+        if (!MayNotify(status)) {
+            Fail([NSString stringWithFormat:
+                @"Notification permission is %@. Run: swvpn notify-setup",
+                StatusName(status)], 77);
+        }
+
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = arguments.count > 0 ? arguments[0] : @"SWVPN";
+        content.body = arguments.count > 1 ? arguments[1] : @"Notification test";
+        content.sound = [UNNotificationSound defaultSound];
+
+        UNNotificationRequest *request = [UNNotificationRequest
+            requestWithIdentifier:[NSString stringWithFormat:@"swvpn-%@",
+                [NSUUID UUID].UUIDString]
+            content:content
+            trigger:nil];
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block NSError *deliveryError = nil;
+        [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+            deliveryError = error;
+            dispatch_semaphore_signal(semaphore);
+        }];
+        if (dispatch_semaphore_wait(semaphore,
+                dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+            Fail(@"Timed out submitting the notification.", 70);
+        }
+        if (deliveryError != nil) {
+            Fail([NSString stringWithFormat:@"Notification delivery error: %@",
+                deliveryError.localizedDescription], 70);
+        }
+        return 0;
+    }
+}
+OBJC
+
+    if ! /usr/bin/xcrun --sdk macosx clang -fobjc-arc -fblocks -O2 \
+        -framework Foundation -framework UserNotifications \
+        "${temp_dir}/Notifier.m" \
+        -o "${temp_app}/Contents/MacOS/swvpn-notifier"; then
+        /bin/rm -rf "$temp_dir"
+        return 1
+    fi
+
+    /usr/bin/plutil -lint "${temp_app}/Contents/Info.plist" >/dev/null 2>&1 || {
+        /bin/rm -rf "$temp_dir"
+        return 1
+    }
+
+    /usr/bin/codesign --force --deep --sign - --identifier "$SWVPN_NOTIFIER_ID" \
+        "$temp_app" >/dev/null 2>&1 || {
+            /bin/rm -rf "$temp_dir"
+            return 1
+        }
+
+    /bin/mkdir -p "${HOME}/Applications"
+    if [ -e "$SWVPN_NOTIFIER_APP" ]; then
+        existing_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            "${SWVPN_NOTIFIER_APP}/Contents/Info.plist" 2>/dev/null || true)"
+        if [ "$existing_id" != "$SWVPN_NOTIFIER_ID" ]; then
+            /bin/rm -rf "$temp_dir"
+            die "${SWVPN_NOTIFIER_APP} already exists and was not created by SWVPN."
+        fi
+        /bin/rm -rf "$SWVPN_NOTIFIER_APP"
+    fi
+    /bin/mv "$temp_app" "$SWVPN_NOTIFIER_APP"
+    /bin/rm -rf "$temp_dir"
+}
+
+cmd_notify_test() {
+    if [ ! -x "$SWVPN_NOTIFIER_EXEC" ]; then
+        die "SWVPN Notifier.app is not installed. Run: swvpn notifier-install"
+    fi
+    if notify "SWVPN notification test" "Notifications are working."; then
+        /usr/bin/printf 'Test sent through SWVPN Notifier.\n'
+    else
+        die "The notification was not accepted. Run: swvpn notify-setup"
+    fi
+}
+
+cmd_notify_status() {
+    if [ ! -x "$SWVPN_NOTIFIER_EXEC" ]; then
+        die "SWVPN Notifier.app is not installed. Run: swvpn notifier-install"
+    fi
+    /usr/bin/printf 'Notification permission: '
+    "$SWVPN_NOTIFIER_EXEC" --status
+}
+
+cmd_notify_setup() {
+    local status
+    if [ ! -x "$SWVPN_NOTIFIER_EXEC" ]; then
+        die "SWVPN Notifier.app is not installed. Run: swvpn notifier-install"
+    fi
+
+    /usr/bin/printf 'macOS should now ask whether SWVPN Notifier may send notifications.\n'
+    /usr/bin/open -W -n "$SWVPN_NOTIFIER_APP" --args --request-permission >/dev/null 2>&1 || true
+    status="$("$SWVPN_NOTIFIER_EXEC" --status 2>/dev/null || true)"
+    /usr/bin/printf 'Notification permission: %s\n' "${status:-unknown}"
+
+    case "$status" in
+        authorized|provisional)
+            cmd_notify_test
+            ;;
+        denied)
+            /usr/bin/printf '%s\n' \
+                'Permission was denied. Enable SWVPN Notifier in System Settings > Notifications.' >&2
+            /usr/bin/open 'x-apple.systempreferences:com.apple.Notifications-Settings.extension' \
+                >/dev/null 2>&1 || true
+            return 1
+            ;;
+        *)
+            /usr/bin/printf '%s\n' \
+                'macOS did not record a notification decision. Run: swvpn notify-setup' >&2
+            return 1
+            ;;
+    esac
+}
+
+usage() {
+    cat <<EOF
+SWVPN ${SWVPN_VERSION}
+
+  swvpn config        Choose your server IP (does not connect)
+  swvpn on            Connect Mac; optional work proxy follows .env
+  swvpn off           Disconnect and restore the previous Mac proxy
+  swvpn status        Show selected server and active connection
+  swvpn test          Verify internet access and exit IP
+  swvpn list          List available server IPs
+  swvpn logs          Show connection and health logs
+  swvpn work status   Check Claude/Codex proxy on $WORK_SSH_HOST
+  swvpn work on       Retry work-server setup (Mac VPN must be on)
+  swvpn notifier-install  Build the optional notification app
+  swvpn notify-test   Send a notification test
+  swvpn notify-status Show notification permissions
+  swvpn notify-setup  Enable notifications in macOS
+
+SWVPN starts only when you run swvpn on. It does not start at login or reboot.
+If you select a server while connected, it is used after swvpn off && swvpn on.
+EOF
+}
+
+case "${1:-help}" in
+    config)         cmd_config "${2:-}" ;;
+    list)           cmd_list ;;
+    on)             cmd_on ;;
+    off)            cmd_off ;;
+    status)         cmd_status ;;
+    test)           cmd_test ;;
+    logs)           cmd_logs ;;
+    work)           "$SWVPN_WORKPROXY" "${2:-status}" ;;
+    notifier-install) install_notifier_app ;;
+    notify-setup)   cmd_notify_setup ;;
+    notify-status)  cmd_notify_status ;;
+    notify-test)    cmd_notify_test ;;
+    _supervise)     cmd_supervise ;;
+    help|-h|--help) usage ;;
+    *)              usage; exit 2 ;;
+esac
